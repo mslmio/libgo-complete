@@ -2,6 +2,12 @@
 
 What each release changed for you, newest first. Each line is a commit's summary, linked to its full description and diff.
 
+## 1.0.3 - 2026-11-09
+
+### Fixes
+
+- Uninstall keeps the bashcompinit line other zsh completions need ([`cd4980e`](https://github.com/mslmio/libgo-complete/commit/cd4980e8e7b6efbd4e032c75b2cf455511ed41b7))
+
 ## 1.0.2 - 2026-10-12
 
 ### Fixes
