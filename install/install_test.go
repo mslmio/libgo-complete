@@ -117,11 +117,56 @@ func TestRcShellRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(body), "complete -C") {
-		t.Errorf("line survived uninstall:\n%s", body)
+	if string(body) != "export PATH=$PATH:/x\n" {
+		t.Errorf("uninstall left %q", body)
 	}
-	if !strings.Contains(string(body), "export PATH=$PATH:/x") {
-		t.Error("uninstall removed the user's own content")
+}
+
+// zsh's bashcompinit line is shared by every tool installed this way and by the
+// user's own `complete` lines, so uninstalling one tool must leave it.
+func TestRcShellUninstallKeepsSharedLine(t *testing.T) {
+	binPath = "/usr/local/bin/mytool"
+	const users = "autoload -U +X bashcompinit && bashcompinit\ncomplete -C /usr/bin/az -o default az\n"
+	for name, start := range map[string]string{
+		"empty":          "",
+		"user's content": "export PATH=$PATH:/x\n",
+		"user's line":    users,
+	} {
+		rc := filepath.Join(t.TempDir(), ".zshrc")
+		if err := os.WriteFile(rc, []byte(start), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s := &rcShell{path: rc, body: ZshCmd}
+		if err := s.install("mytool"); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.install("other"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.uninstall("other"); err != nil {
+			t.Fatal(err)
+		}
+		after, err := os.ReadFile(rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != string(before) {
+			t.Errorf("%s: uninstalling other changed what mytool's install left:\n%q\nto\n%q", name, before, after)
+		}
+		if err := s.uninstall("mytool"); err != nil {
+			t.Fatal(err)
+		}
+		after, err = os.ReadFile(rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != start {
+			t.Errorf("%s: install and uninstall left %q, not %q", name, after, start)
+		}
 	}
 }
 

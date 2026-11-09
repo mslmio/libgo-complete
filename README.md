@@ -55,7 +55,7 @@ install.Uninstall("mytool")
 install.BashCmd("mytool")    // or print the line for manual installation
 ```
 
-A startup file is only created for a shell that is actually installed, so a machine without zsh does not grow a `~/.zshrc`. Uninstall writes through a neighboring file and renames, so an interrupted run cannot leave a truncated startup file.
+A startup file is only created for a shell that is actually installed, so a machine without zsh does not grow a `~/.zshrc`. Uninstall takes out only the lines Install added, so the `bashcompinit` line another tool's completion in `~/.zshrc` needs stays, and it writes through a neighboring file and renames, so an interrupted run cannot leave a truncated startup file.
 
 ## Prior art
 

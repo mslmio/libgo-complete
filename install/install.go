@@ -57,7 +57,7 @@ func Install(cmd string) error {
 	return each(cmd, func(s shell) error { return s.install(cmd) })
 }
 
-// Uninstall removes it again.
+// Uninstall removes what Install added, leaving other tools' lines in place.
 func Uninstall(cmd string) error {
 	return each(cmd, func(s shell) error { return s.uninstall(cmd) })
 }
@@ -240,17 +240,7 @@ func (s *rcShell) uninstall(cmd string) error {
 	if !containsBlock(string(data), want) {
 		return fmt.Errorf("not installed in %s", s.path)
 	}
-	drop := make(map[string]bool, 2)
-	for _, line := range strings.Split(want, "\n") {
-		drop[line] = true
-	}
-	var kept []string
-	for _, line := range strings.Split(string(data), "\n") {
-		if drop[line] {
-			continue
-		}
-		kept = append(kept, line)
-	}
+	kept := dropBlock(strings.Split(string(data), "\n"), strings.Split(want, "\n"))
 	// Written through a neighboring file and renamed, so an interrupted
 	// uninstall cannot leave someone with a truncated startup file.
 	tmp := s.path + ".complete.tmp"
@@ -262,6 +252,27 @@ func (s *rcShell) uninstall(cmd string) error {
 		return err
 	}
 	return nil
+}
+
+// dropBlock removes what install appended: each copy of the block's last line, with the block's
+// other lines and a blank line directly above it. They go only from there, since zsh's bashcompinit
+// line is shared by every tool installed this way and by the user's own `complete` lines.
+func dropBlock(lines, block []string) []string {
+	own := block[len(block)-1]
+	var kept []string
+	for _, line := range lines {
+		if line != own {
+			kept = append(kept, line)
+			continue
+		}
+		for i := len(block) - 2; i >= 0 && len(kept) > 0 && kept[len(kept)-1] == block[i]; i-- {
+			kept = kept[:len(kept)-1]
+		}
+		if n := len(kept); n > 0 && kept[n-1] == "" {
+			kept = kept[:n-1]
+		}
+	}
+	return kept
 }
 
 // containsBlock reports whether every line of block appears in body.
