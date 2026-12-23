@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 )
 
@@ -246,7 +245,19 @@ func (s *rcShell) installed(cmd string) bool {
 	if err != nil {
 		return false
 	}
-	return containsBlock(strings.Split(string(data), "\n"), strings.Split(want, "\n"), cmd)
+	body := string(data)
+	if containsBlock(body, want) {
+		return true
+	}
+	// A line calling this binary by another path completes it too: the path BashCmd names depends on
+	// PATH, and before 1.0.4 it was always the file's.
+	own := want[strings.LastIndex(want, "\n")+1:]
+	for _, line := range strings.Split(body, "\n") {
+		if bin, ok := lineBin(line, cmd); ok && sameFile(bin, binPath) {
+			return containsBlock(body, strings.TrimSuffix(want, own)+line)
+		}
+	}
+	return false
 }
 
 func (s *rcShell) install(cmd string) error {
@@ -254,7 +265,9 @@ func (s *rcShell) install(cmd string) error {
 	if err != nil {
 		return err
 	}
-	if s.installed(cmd) {
+	// Only the line written now counts here. One calling the file behind a link breaks at the next
+	// upgrade, so the link's is added after it, and the shell takes the last.
+	if data, err := os.ReadFile(s.path); err == nil && containsBlock(string(data), want) {
 		return fmt.Errorf("already installed in %s", s.path)
 	}
 	f, err := os.OpenFile(s.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
@@ -297,14 +310,14 @@ func (s *rcShell) uninstall(cmd string) error {
 	return nil
 }
 
-// dropBlock removes what install appended: each line completing cmd, whichever path it calls, since
-// an earlier version may have named a file an upgrade has removed. The block's other lines and a
-// blank line go with it, but only from directly above, since zsh's bashcompinit line is shared by
-// every tool installed this way and by the user's own `complete` lines.
+// dropBlock removes what install appended: each line it wrote for cmd, with the block's other lines
+// and a blank line directly above it. They go only from there, since zsh's bashcompinit line is
+// shared by every tool installed this way and by the user's own `complete` lines.
 func dropBlock(lines, block []string, cmd string) []string {
+	own := block[len(block)-1]
 	var kept []string
 	for _, line := range lines {
-		if _, ok := lineBin(line, cmd); !ok {
+		if line != own && !wroteLine(line, cmd) {
 			kept = append(kept, line)
 			continue
 		}
@@ -318,19 +331,30 @@ func dropBlock(lines, block []string, cmd string) []string {
 	return kept
 }
 
-// containsBlock reports whether lines hold the block. Its last line counts by any path to this
-// binary, since the one BashCmd names depends on PATH.
-func containsBlock(lines, block []string, cmd string) bool {
-	last := len(block) - 1
-	for _, line := range block[:last] {
-		if !slices.Contains(lines, line) {
+// wroteLine reports whether install wrote line for cmd on another day: it calls this binary by
+// another path, or a file an upgrade has removed. A line calling some other program that is there
+// belongs to that program, and one with a relative path or more options was written by hand.
+func wroteLine(line, cmd string) bool {
+	bin, ok := lineBin(line, cmd)
+	if !ok || !filepath.IsAbs(bin) || strings.Contains(bin, " ") {
+		return false
+	}
+	_, err := os.Stat(bin)
+	return errors.Is(err, os.ErrNotExist) || sameFile(bin, binPath)
+}
+
+// containsBlock reports whether every line of block appears in body.
+func containsBlock(body, block string) bool {
+	lines := make(map[string]bool)
+	for _, line := range strings.Split(body, "\n") {
+		lines[line] = true
+	}
+	for _, line := range strings.Split(block, "\n") {
+		if !lines[line] {
 			return false
 		}
 	}
-	return slices.ContainsFunc(lines, func(line string) bool {
-		bin, ok := lineBin(line, cmd)
-		return line == block[last] || ok && sameFile(bin, binPath)
-	})
+	return true
 }
 
 // fishShell is configured by a file in the completions directory.

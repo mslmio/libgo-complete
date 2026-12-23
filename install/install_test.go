@@ -241,7 +241,8 @@ func TestInstallSurvivesUpgrade(t *testing.T) {
 }
 
 // Before 1.0.4 the line named the file behind the link. One whose file is gone completes nothing, so
-// it does not count as installed, and uninstall takes it out; one whose file still runs counts.
+// it does not count as installed; one whose file still runs counts, and installing again adds the
+// link's line, which outlives it. Uninstall takes out all of them.
 func TestRcShellLineNamingTheFile(t *testing.T) {
 	saved := binPath
 	t.Cleanup(func() { binPath = saved })
@@ -257,14 +258,56 @@ func TestRcShellLineNamingTheFile(t *testing.T) {
 	if !s.installed("mytool") {
 		t.Error("a line calling this binary by its file does not count as installed")
 	}
+	if err := s.install("mytool"); err != nil {
+		t.Errorf("installing over a line that names the file: %s", err)
+	}
+	if err := s.install("mytool"); err == nil {
+		t.Error("the link's line was added twice")
+	}
 
 	old := binPath
 	binPath = linkVersion(t, root, link, "1.0.1")
 	if err := os.Remove(old); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.uninstall("mytool"); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(s.path); string(after) != others {
+		t.Errorf("uninstall left %q, want %q", after, others)
+	}
+
+	if err := os.WriteFile(s.path, []byte("complete -C "+old+" -o default mytool\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if s.installed("mytool") {
 		t.Error("a line calling a file that is gone counts as installed")
+	}
+}
+
+// Uninstall leaves a line install did not write: another program of the same name that is there, and
+// what a person wrote with a relative path or more options.
+func TestRcShellUninstallKeepsOthersLines(t *testing.T) {
+	saved := binPath
+	t.Cleanup(func() { binPath = saved })
+	root := t.TempDir()
+	t.Setenv("PATH", "")
+	binPath = filepath.Join(root, "mine")
+	packaged := filepath.Join(root, "packaged")
+	for _, bin := range []string{binPath, packaged} {
+		if err := os.WriteFile(bin, nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	others := "complete -C " + packaged + " -o default mytool\n" +
+		"complete -C /gone/wrapper -o nospace -o default mytool\n" +
+		"complete -C wrapper -o default mytool\n"
+	s := &rcShell{path: filepath.Join(root, "rc"), body: BashCmd}
+	if err := os.WriteFile(s.path, []byte(others), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.uninstall("mytool"); err == nil {
+		t.Error("uninstall found something to remove")
 	}
 	if err := s.install("mytool"); err != nil {
 		t.Fatal(err)
