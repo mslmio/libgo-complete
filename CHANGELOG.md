@@ -2,6 +2,12 @@
 
 What each release changed for you, newest first. Each line is a commit's summary, linked to its full description and diff.
 
+## 1.0.4 - 2026-12-23
+
+### Fixes
+
+- Completion keeps working after an upgrade that moves the binary ([`02cd4ae`](https://github.com/mslmio/libgo-complete/commit/02cd4ae748f45ee6c2063fe83e97c761b95a41cf))
+
 ## 1.0.3 - 2026-11-09
 
 ### Fixes
