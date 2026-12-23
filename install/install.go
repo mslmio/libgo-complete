@@ -14,12 +14,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
-// binPath is the absolute path of the running binary, which is what the shell
-// must call back into. Resolved once; an empty value means we could not tell,
-// and every installer refuses rather than writing a line that does nothing.
+// binPath is the absolute path of the running binary, the file the shell must
+// call back into (binFor picks the path to it). Resolved once; an empty value
+// means we could not tell, and every installer refuses rather than writing a
+// line that does nothing.
 var binPath = resolveBinPath()
 
 // Run performs an install or uninstall, prompting first unless yes is set.
@@ -72,32 +74,34 @@ func IsInstalled(cmd string) bool {
 	return false
 }
 
-// BashCmd is the line bash needs in ~/.bashrc.
+// BashCmd is the line bash needs in ~/.bashrc. Like ZshCmd's and FishCmd's, it calls the binary by
+// the path PATH finds cmd at when that is this binary, so it survives an upgrade that moves the file
+// behind a link.
 func BashCmd(cmd string) (string, error) {
-	if binPath == "" {
-		return "", errors.New("complete: cannot determine this binary's path")
+	bin, err := binFor(cmd)
+	if err != nil {
+		return "", err
 	}
 	// -o default keeps bash's own filename completion as a fallback, so a path
 	// argument still completes where we predict nothing.
-	return fmt.Sprintf("complete -C %s -o default %s", binPath, cmd), nil
+	return linePrefix + bin + lineSuffix + cmd, nil
 }
 
 // ZshCmd is the lines zsh needs in ~/.zshrc.
 func ZshCmd(cmd string) (string, error) {
-	if binPath == "" {
-		return "", errors.New("complete: cannot determine this binary's path")
+	line, err := BashCmd(cmd)
+	if err != nil {
+		return "", err
 	}
 	// zsh has no native `complete -C`; bashcompinit provides it.
-	return fmt.Sprintf(
-		"autoload -U +X bashcompinit && bashcompinit\ncomplete -C %s -o default %s",
-		binPath, cmd,
-	), nil
+	return "autoload -U +X bashcompinit && bashcompinit\n" + line, nil
 }
 
 // FishCmd is the completion file fish needs.
 func FishCmd(cmd string) (string, error) {
-	if binPath == "" {
-		return "", errors.New("complete: cannot determine this binary's path")
+	bin, err := binFor(cmd)
+	if err != nil {
+		return "", err
 	}
 	// `commandline -cp` is the line up to the cursor. When the cursor sits on
 	// whitespace there is no current token, and the trailing space has to be
@@ -109,7 +113,30 @@ func FishCmd(cmd string) (string, error) {
     and set COMP_LINE "$COMP_LINE "
     %[2]s
 end
-complete -f -c %[1]s -a "(__complete_%[1]s)"`, cmd, binPath), nil
+complete -f -c %[1]s -a "(__complete_%[1]s)"`, cmd, bin), nil
+}
+
+// binFor is the path a shell is told to call for cmd: the one PATH finds cmd at when that is this
+// binary, and the binary's own otherwise. A package manager replaces the file at each upgrade and
+// keeps the link (Homebrew's bin/tool, into Cellar/tool/<version>/bin), so a line naming the file
+// calls a path that is gone after the next one.
+func binFor(cmd string) (string, error) {
+	if binPath == "" {
+		return "", errors.New("complete: cannot determine this binary's path")
+	}
+	if link, err := exec.LookPath(cmd); err == nil && filepath.IsAbs(link) && sameFile(link, binPath) {
+		return link, nil
+	}
+	return binPath, nil
+}
+
+func sameFile(a, b string) bool {
+	sa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	sb, err := os.Stat(b)
+	return err == nil && os.SameFile(sa, sb)
 }
 
 // each applies fn to every shell present, collecting failures rather than
@@ -189,6 +216,21 @@ func fishConfigDir(home string) string {
 	return ""
 }
 
+// A completion line is linePrefix, the binary's path, lineSuffix and the command.
+const (
+	linePrefix = "complete -C "
+	lineSuffix = " -o default "
+)
+
+// lineBin is the binary a startup file's line calls to complete cmd, and whether it is such a line.
+func lineBin(line, cmd string) (string, bool) {
+	rest, ok := strings.CutPrefix(line, linePrefix)
+	if !ok {
+		return "", false
+	}
+	return strings.CutSuffix(rest, lineSuffix+cmd)
+}
+
 // rcShell is a shell configured by a line in a startup file.
 type rcShell struct {
 	path string
@@ -204,7 +246,7 @@ func (s *rcShell) installed(cmd string) bool {
 	if err != nil {
 		return false
 	}
-	return containsBlock(string(data), want)
+	return containsBlock(strings.Split(string(data), "\n"), strings.Split(want, "\n"), cmd)
 }
 
 func (s *rcShell) install(cmd string) error {
@@ -237,10 +279,11 @@ func (s *rcShell) uninstall(cmd string) error {
 	if err != nil {
 		return err
 	}
-	if !containsBlock(string(data), want) {
+	lines := strings.Split(string(data), "\n")
+	kept := dropBlock(lines, strings.Split(want, "\n"), cmd)
+	if len(kept) == len(lines) {
 		return fmt.Errorf("not installed in %s", s.path)
 	}
-	kept := dropBlock(strings.Split(string(data), "\n"), strings.Split(want, "\n"))
 	// Written through a neighboring file and renamed, so an interrupted
 	// uninstall cannot leave someone with a truncated startup file.
 	tmp := s.path + ".complete.tmp"
@@ -254,14 +297,14 @@ func (s *rcShell) uninstall(cmd string) error {
 	return nil
 }
 
-// dropBlock removes what install appended: each copy of the block's last line, with the block's
-// other lines and a blank line directly above it. They go only from there, since zsh's bashcompinit
-// line is shared by every tool installed this way and by the user's own `complete` lines.
-func dropBlock(lines, block []string) []string {
-	own := block[len(block)-1]
+// dropBlock removes what install appended: each line completing cmd, whichever path it calls, since
+// an earlier version may have named a file an upgrade has removed. The block's other lines and a
+// blank line go with it, but only from directly above, since zsh's bashcompinit line is shared by
+// every tool installed this way and by the user's own `complete` lines.
+func dropBlock(lines, block []string, cmd string) []string {
 	var kept []string
 	for _, line := range lines {
-		if line != own {
+		if _, ok := lineBin(line, cmd); !ok {
 			kept = append(kept, line)
 			continue
 		}
@@ -275,18 +318,19 @@ func dropBlock(lines, block []string) []string {
 	return kept
 }
 
-// containsBlock reports whether every line of block appears in body.
-func containsBlock(body, block string) bool {
-	lines := make(map[string]bool)
-	for _, line := range strings.Split(body, "\n") {
-		lines[line] = true
-	}
-	for _, line := range strings.Split(block, "\n") {
-		if !lines[line] {
+// containsBlock reports whether lines hold the block. Its last line counts by any path to this
+// binary, since the one BashCmd names depends on PATH.
+func containsBlock(lines, block []string, cmd string) bool {
+	last := len(block) - 1
+	for _, line := range block[:last] {
+		if !slices.Contains(lines, line) {
 			return false
 		}
 	}
-	return true
+	return slices.ContainsFunc(lines, func(line string) bool {
+		bin, ok := lineBin(line, cmd)
+		return line == block[last] || ok && sameFile(bin, binPath)
+	})
 }
 
 // fishShell is configured by a file in the completions directory.
@@ -328,7 +372,7 @@ func resolveBinPath() string {
 	if err != nil {
 		return ""
 	}
-	// Resolved through symlinks so a link that later moves does not leave the
+	// Resolved through symlinks, so a link that is not on PATH and later moves does not leave the
 	// shell calling a path that no longer exists.
 	if real, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = real

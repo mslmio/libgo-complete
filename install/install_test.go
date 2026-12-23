@@ -195,6 +195,139 @@ func TestRcShellNoTrailingNewline(t *testing.T) {
 	}
 }
 
+// A package manager replaces the file at each upgrade and keeps the link on PATH, as Homebrew's
+// bin/mytool points into Cellar/mytool/<version>/bin, so the line has to name the link.
+func TestInstallSurvivesUpgrade(t *testing.T) {
+	saved := binPath
+	t.Cleanup(func() { binPath = saved })
+	for name, body := range map[string]func(string) (string, error){"bash": BashCmd, "zsh": ZshCmd} {
+		root := t.TempDir()
+		link := filepath.Join(root, "bin", "mytool")
+		t.Setenv("PATH", filepath.Dir(link))
+		binPath = linkVersion(t, root, link, "1.0.0")
+		s := &rcShell{path: filepath.Join(root, "rc"), body: body}
+		if err := os.WriteFile(s.path, []byte("alias ll='ls -l'\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.install("mytool"); err != nil {
+			t.Fatal(err)
+		}
+		if got := calledBin(t, s.path); got != link {
+			t.Errorf("%s: the line calls %s, want the link %s", name, got, link)
+		}
+
+		old := binPath
+		binPath = linkVersion(t, root, link, "1.0.1")
+		if err := os.Remove(old); err != nil {
+			t.Fatal(err)
+		}
+		if !s.installed("mytool") {
+			t.Errorf("%s: not installed after an upgrade", name)
+		}
+		if err := s.uninstall("mytool"); err != nil {
+			t.Errorf("%s: %s", name, err)
+		}
+		if after, _ := os.ReadFile(s.path); string(after) != "alias ll='ls -l'\n" {
+			t.Errorf("%s: uninstall left %q", name, after)
+		}
+	}
+	fish, err := FishCmd("mytool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(fish, "Cellar") {
+		t.Errorf("fish calls the versioned file:\n%s", fish)
+	}
+}
+
+// Before 1.0.4 the line named the file behind the link. One whose file is gone completes nothing, so
+// it does not count as installed, and uninstall takes it out; one whose file still runs counts.
+func TestRcShellLineNamingTheFile(t *testing.T) {
+	saved := binPath
+	t.Cleanup(func() { binPath = saved })
+	root := t.TempDir()
+	link := filepath.Join(root, "bin", "mytool")
+	t.Setenv("PATH", filepath.Dir(link))
+	binPath = linkVersion(t, root, link, "1.0.0")
+	s := &rcShell{path: filepath.Join(root, "rc"), body: BashCmd}
+	const others = "complete -C /usr/bin/mytool2 -o default mytool2\n"
+	if err := os.WriteFile(s.path, []byte(others+"\ncomplete -C "+binPath+" -o default mytool\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !s.installed("mytool") {
+		t.Error("a line calling this binary by its file does not count as installed")
+	}
+
+	old := binPath
+	binPath = linkVersion(t, root, link, "1.0.1")
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	if s.installed("mytool") {
+		t.Error("a line calling a file that is gone counts as installed")
+	}
+	if err := s.install("mytool"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.uninstall("mytool"); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(s.path); string(after) != others {
+		t.Errorf("uninstall left %q, want %q", after, others)
+	}
+}
+
+// Another program of the same name earlier on PATH is not this binary, so the line names the file.
+func TestBashCmdOtherBinaryOnPath(t *testing.T) {
+	saved := binPath
+	t.Cleanup(func() { binPath = saved })
+	root := t.TempDir()
+	link := filepath.Join(root, "bin", "mytool")
+	linkVersion(t, root, link, "1.0.0")
+	t.Setenv("PATH", filepath.Dir(link))
+	binPath = filepath.Join(root, "mine")
+	if err := os.WriteFile(binPath, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := BashCmd("mytool"); err != nil || line != "complete -C "+binPath+" -o default mytool" {
+		t.Errorf("got %q, %v", line, err)
+	}
+}
+
+// linkVersion installs one version the way Homebrew does and returns its file.
+func linkVersion(t *testing.T, root, link, version string) string {
+	t.Helper()
+	bin := filepath.Join(root, "Cellar", "mytool", version, "bin", "mytool")
+	for _, dir := range []string{filepath.Dir(bin), filepath.Dir(link)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(bin, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(link)
+	if err := os.Symlink(bin, link); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// calledBin is the binary mytool's line in the startup file at path calls.
+func calledBin(t *testing.T, path string) string {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(body), "\n") {
+		if bin, ok := lineBin(line, "mytool"); ok {
+			return bin
+		}
+	}
+	return ""
+}
+
 func TestFishShellRoundTrip(t *testing.T) {
 	binPath = "/usr/local/bin/mytool"
 	dir := t.TempDir()

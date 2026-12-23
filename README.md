@@ -55,7 +55,7 @@ install.Uninstall("mytool")
 install.BashCmd("mytool")    // or print the line for manual installation
 ```
 
-A startup file is only created for a shell that is actually installed, so a machine without zsh does not grow a `~/.zshrc`. Uninstall takes out only the lines Install added, so the `bashcompinit` line another tool's completion in `~/.zshrc` needs stays, and it writes through a neighboring file and renames, so an interrupted run cannot leave a truncated startup file.
+A startup file is only created for a shell that is actually installed, so a machine without zsh does not grow a `~/.zshrc`. The line calls your binary by the path `PATH` finds it at, so it keeps working after an upgrade that moves the file behind a link, as Homebrew's does. Uninstall takes out only the lines Install added, an earlier version's included, so the `bashcompinit` line another tool's completion in `~/.zshrc` needs stays, and it writes through a neighboring file and renames, so an interrupted run cannot leave a truncated startup file.
 
 ## Prior art
 
