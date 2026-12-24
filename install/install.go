@@ -160,12 +160,17 @@ func each(cmd string, fn func(shell) error) error {
 		}
 	}
 	// Every shell refusing for the same reason is a real failure; one of three
-	// refusing is usually "already installed" and not worth failing over.
-	if len(errs) == len(found) {
-		return errors.Join(errs...)
+	// refusing is usually "already installed" and not worth failing over. One that
+	// still completes after an uninstall is.
+	err := errors.Join(errs...)
+	if len(errs) == len(found) || errors.Is(err, errKept) {
+		return err
 	}
 	return nil
 }
+
+// errKept is a completion uninstall left in place, since install did not write it.
+var errKept = errors.New("install did not write it, so delete it yourself")
 
 // shell is one shell's integration.
 type shell interface {
@@ -255,9 +260,7 @@ func (s *rcShell) installed(cmd string) bool {
 	}
 	// A line calling this binary by another path completes it too: the path BashCmd names depends on
 	// PATH, and before 1.0.4 it was always the file's.
-	line, ok := lastLine(string(data), want, cmd)
-	bin, _ := lineBin(line, cmd)
-	return ok && (strings.HasSuffix(want, line) || sameFile(bin, binPath))
+	return completes(string(data), want, cmd, func(bin string) bool { return sameFile(bin, binPath) })
 }
 
 func (s *rcShell) install(cmd string) error {
@@ -267,10 +270,9 @@ func (s *rcShell) install(cmd string) error {
 	}
 	// Only the line written now counts here. One calling the file behind a link breaks at the next
 	// upgrade, so the link's is added after it, and the shell takes the last.
-	if data, err := os.ReadFile(s.path); err == nil {
-		if line, ok := lastLine(string(data), want, cmd); ok && strings.HasSuffix(want, line) {
-			return fmt.Errorf("already installed in %s", s.path)
-		}
+	none := func(string) bool { return false }
+	if data, err := os.ReadFile(s.path); err == nil && completes(string(data), want, cmd, none) {
+		return fmt.Errorf("already installed in %s", s.path)
 	}
 	f, err := os.OpenFile(s.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -303,9 +305,8 @@ func (s *rcShell) uninstall(cmd string) error {
 }
 
 // replaceFile gives the file at path new content, through a neighboring file and a rename, so an
-// interrupted uninstall cannot leave someone with a truncated startup file. The rename lands on the
-// file behind a link, which a dotfiles repository keeps, and that file's mode stays: it can hold
-// tokens.
+// interrupted run cannot leave someone with a truncated startup file. The rename lands on the file
+// behind a link, which a dotfiles repository keeps, and that file's mode stays: it can hold tokens.
 func replaceFile(path, body string) error {
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -322,6 +323,9 @@ func replaceFile(path, body string) error {
 	}
 	_, err = tmp.WriteString(body)
 	if err == nil {
+		// Only root can give a file away, and root is who has to: under sudo the user's own startup
+		// file would otherwise become one they cannot read. Before the mode, which a chown can clear.
+		_ = keepOwner(tmp, st)
 		err = tmp.Chmod(st.Mode().Perm())
 	}
 	if closeErr := tmp.Close(); err == nil {
@@ -361,40 +365,55 @@ func dropBlock(lines, block []string, cmd string) []string {
 // more options was written by hand.
 func wroteLine(line, cmd string) bool {
 	bin, ok := lineBin(line, cmd)
-	return ok && filepath.IsAbs(bin) && !strings.Contains(bin, " ") && wasOurs(bin)
+	return ok && wasOurs(bin)
 }
 
-// wasOurs reports whether bin, a path a shell was told to call, is this binary by another path or a
-// file an upgrade has removed. Some other program that is there is that program's to complete.
+// wasOurs reports whether bin, what a shell was told to call, is this binary by another path or a file
+// an upgrade has removed. Some other program that is there is that program's to complete.
 func wasOurs(bin string) bool {
-	_, err := os.Stat(bin)
-	return errors.Is(err, os.ErrNotExist) || sameFile(bin, binPath)
+	return isGone(bin) || filepath.IsAbs(bin) && sameFile(bin, binPath)
 }
 
-// lastLine is the last line of body that completes cmd, the one the shell uses, and whether block's
-// other lines are above it, without which it does nothing.
-func lastLine(body, block, cmd string) (string, bool) {
+// isGone reports whether bin is the path of a file that is not there. A call with options after the
+// path is no path, and was written by hand.
+func isGone(bin string) bool {
+	if !filepath.IsAbs(bin) || strings.ContainsAny(bin, " \t") {
+		return false
+	}
+	_, err := os.Stat(bin)
+	return errors.Is(err, os.ErrNotExist)
+}
+
+// completes reports whether body, a startup file, completes cmd with block's last line, or with a line
+// whose binary also accepts. The shell takes the last line for a command, so one below calling a file
+// that is gone undoes it, and block's other lines do nothing unless they come first.
+func completes(body, block, cmd string, also func(bin string) bool) bool {
 	lines := strings.Split(body, "\n")
-	last := len(lines) - 1
-	for ; last >= 0; last-- {
-		if _, ok := lineBin(lines[last], cmd); ok {
-			break
-		}
-	}
-	if last < 0 {
-		return "", false
-	}
-	above := make(map[string]bool)
-	for _, line := range lines[:last] {
-		above[line] = true
-	}
 	needed := strings.Split(block, "\n")
-	for _, line := range needed[:len(needed)-1] {
-		if !above[line] {
-			return "", false
+	own := needed[len(needed)-1]
+	for i := len(lines) - 1; i >= 0; i-- {
+		bin, ok := lineBin(lines[i], cmd)
+		if lines[i] == own || ok && also(bin) {
+			return holdsAll(lines[:i], needed[:len(needed)-1])
+		}
+		if ok && isGone(bin) {
+			return false
 		}
 	}
-	return lines[last], true
+	return false
+}
+
+func holdsAll(lines, needed []string) bool {
+	have := make(map[string]bool)
+	for _, line := range lines {
+		have[line] = true
+	}
+	for _, line := range needed {
+		if !have[line] {
+			return false
+		}
+	}
+	return true
 }
 
 // fishShell is configured by a file in the completions directory.
@@ -406,12 +425,12 @@ func (s *fishShell) file(cmd string) string {
 
 func (s *fishShell) installed(cmd string) bool {
 	body, err := os.ReadFile(s.file(cmd))
-	if err != nil {
+	if err != nil || isBlank(body) {
 		return false
 	}
 	// A file someone wrote completes cmd in its own way.
 	bin, ok := fishBin(string(body), cmd)
-	return !ok || bin == binPath || sameFile(bin, binPath)
+	return !ok || bin == binPath || !isGone(bin)
 }
 
 func (s *fishShell) install(cmd string) error {
@@ -419,34 +438,41 @@ func (s *fishShell) install(cmd string) error {
 	if err != nil {
 		return err
 	}
-	have, err := os.ReadFile(s.file(cmd))
-	switch {
-	case err == nil && strings.TrimRight(string(have), "\n") == want:
-		return fmt.Errorf("already installed at %s", s.file(cmd))
-	case err == nil && !wroteFish(string(have), cmd):
-		return fmt.Errorf("%s is not one install wrote; delete it and install again to replace it", s.file(cmd))
-	case err != nil && !errors.Is(err, os.ErrNotExist):
+	path := s.file(cmd)
+	have, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(path, []byte(want+"\n"), 0o644)
+	}
+	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.file(cmd)), 0o755); err != nil {
-		return err
+	// What an earlier install wrote is brought up to date. A blank file is one it was stopped at.
+	if strings.TrimRight(string(have), "\n") == want || !isBlank(have) && !wroteFish(string(have), cmd) {
+		return fmt.Errorf("already installed at %s", path)
 	}
-	return os.WriteFile(s.file(cmd), []byte(want+"\n"), 0o644)
+	return replaceFile(path, want+"\n")
 }
 
 func (s *fishShell) uninstall(cmd string) error {
-	body, err := os.ReadFile(s.file(cmd))
+	path := s.file(cmd)
+	body, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("not installed in %s", s.dir)
 	}
-	if !wroteFish(string(body), cmd) {
-		return fmt.Errorf("%s is not one install wrote; delete it yourself to remove it", s.file(cmd))
+	if !isBlank(body) && !wroteFish(string(body), cmd) {
+		return fmt.Errorf("%s still completes %s: %w", path, cmd, errKept)
 	}
-	return os.Remove(s.file(cmd))
+	return os.Remove(path)
 }
 
-// fishBin is the binary a completion file calls to complete cmd, and whether the file is one FishCmd
-// prints.
+func isBlank(body []byte) bool {
+	return strings.TrimSpace(string(body)) == ""
+}
+
+// fishBin is what a completion file calls to complete cmd, and whether the file is one FishCmd prints.
 func fishBin(body, cmd string) (string, bool) {
 	before, after := fishBody(cmd)
 	rest, ok := strings.CutPrefix(strings.TrimRight(body, "\n"), before)
@@ -460,7 +486,7 @@ func fishBin(body, cmd string) (string, bool) {
 // wroteFish reports whether install wrote the completion file, today or on another day.
 func wroteFish(body, cmd string) bool {
 	bin, ok := fishBin(body, cmd)
-	return ok && (bin == binPath || filepath.IsAbs(bin) && wasOurs(bin))
+	return ok && (bin == binPath || wasOurs(bin))
 }
 
 // resolveBinPath finds the absolute path of the running binary.

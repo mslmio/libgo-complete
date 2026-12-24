@@ -551,6 +551,7 @@ func TestFishShellKeepsOthersFile(t *testing.T) {
 	}
 	for name, body := range map[string]string{
 		"by hand":         "complete -c mytool -s h -d Help\n",
+		"options added":   strings.Replace(other, packaged, "/usr/local/bin/mytool --fast", 1) + "\n",
 		"edited":          other + "\ncomplete -c mytool -s h -d Help\n",
 		"another program": other + "\n",
 	} {
@@ -570,5 +571,93 @@ func TestFishShellKeepsOthersFile(t *testing.T) {
 		if after, _ := os.ReadFile(s.file("mytool")); string(after) != body {
 			t.Errorf("%s: the file became %q", name, after)
 		}
+	}
+}
+
+// An install stopped before it wrote anything leaves an empty file, which is no one's.
+func TestFishShellBlankFile(t *testing.T) {
+	binPath = "/usr/local/bin/mytool"
+	s := &fishShell{dir: t.TempDir()}
+	if err := s.install("mytool"); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := os.ReadFile(s.file("mytool"))
+	if err := os.Truncate(s.file("mytool"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if s.installed("mytool") {
+		t.Error("an empty file counts as installed")
+	}
+	if err := s.install("mytool"); err != nil {
+		t.Error(err)
+	}
+	if got, _ := os.ReadFile(s.file("mytool")); string(got) != string(want) {
+		t.Errorf("install left %q", got)
+	}
+}
+
+// Two copies of a tool that install in turn each find their own line and add no other, and a line the
+// user wrote below it with more options is theirs to win.
+func TestRcShellLeavesOthersBelow(t *testing.T) {
+	saved := binPath
+	t.Cleanup(func() { binPath = saved })
+	root := t.TempDir()
+	t.Setenv("PATH", "")
+	for name, body := range map[string]func(string) (string, error){"bash": BashCmd, "zsh": ZshCmd} {
+		s := &rcShell{path: filepath.Join(root, name), body: body}
+		for round := 0; round < 3; round++ {
+			for _, bin := range []string{"packaged", "dev"} {
+				binPath = filepath.Join(root, bin)
+				if err := os.WriteFile(binPath, nil, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.install("mytool"); (err == nil) != (round == 0) {
+					t.Errorf("%s, round %d, %s: %v", name, round, bin, err)
+				}
+			}
+		}
+		f, err := os.OpenFile(s.path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString("complete -C " + binPath + " -o nospace -o default mytool\n"); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		if !s.installed("mytool") {
+			t.Errorf("%s: the user's own line below made it count as not installed", name)
+		}
+		if err := s.install("mytool"); err == nil {
+			t.Errorf("%s: a line was added over the user's own", name)
+		}
+	}
+}
+
+// Uninstalling from bash while fish keeps a file someone wrote says so, or the completion still there
+// looks like a failure of the shell.
+func TestUninstallReportsWhatStays(t *testing.T) {
+	binPath = "/usr/local/bin/mytool"
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("PATH", "")
+	fish := &fishShell{dir: filepath.Join(home, ".config", "fish")}
+	if err := os.MkdirAll(filepath.Dir(fish.file("mytool")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".bashrc"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fish.file("mytool"), []byte("complete -c mytool -s h\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Install("mytool"); err != nil {
+		t.Errorf("install: %s", err)
+	}
+	if err := Uninstall("mytool"); err == nil || !strings.Contains(err.Error(), fish.file("mytool")) {
+		t.Errorf("uninstall said %v", err)
+	}
+	if body, _ := os.ReadFile(filepath.Join(home, ".bashrc")); len(body) != 0 {
+		t.Errorf("uninstall left %q in .bashrc", body)
 	}
 }
