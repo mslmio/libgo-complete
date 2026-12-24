@@ -437,3 +437,138 @@ func TestRcShellUninstallKeepsLinkAndMode(t *testing.T) {
 		}
 	}
 }
+
+// The shell uses the last line for a command, so one calling a file that is gone below the right line
+// means no completion, whatever is above it.
+func TestRcShellLastLineCounts(t *testing.T) {
+	binPath = "/usr/local/bin/mytool"
+	for name, body := range map[string]func(string) (string, error){"bash": BashCmd, "zsh": ZshCmd} {
+		s := &rcShell{path: filepath.Join(t.TempDir(), "rc"), body: body}
+		if err := s.install("mytool"); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(s.path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString("complete -C /gone/mytool -o default mytool\n"); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+
+		if s.installed("mytool") {
+			t.Errorf("%s: installed, though the last line calls a file that is gone", name)
+		}
+		if err := s.install("mytool"); err != nil {
+			t.Errorf("%s: %s", name, err)
+		}
+		if !s.installed("mytool") {
+			t.Errorf("%s: not installed after installing again", name)
+		}
+		if err := s.install("mytool"); err == nil {
+			t.Errorf("%s: the line was added twice", name)
+		}
+		if err := s.uninstall("mytool"); err != nil {
+			t.Fatal(err)
+		}
+		if after, _ := os.ReadFile(s.path); strings.TrimSpace(string(after)) != "" {
+			t.Errorf("%s: uninstall left %q", name, after)
+		}
+	}
+}
+
+// An earlier install's fish file can call the file behind a link, which the next upgrade deletes.
+// Installing again has to repair it, since fish reads nothing else.
+func TestFishShellRepairsStaleFile(t *testing.T) {
+	saved := binPath
+	t.Cleanup(func() { binPath = saved })
+	root := t.TempDir()
+	link := filepath.Join(root, "bin", "mytool")
+	t.Setenv("PATH", "")
+	binPath = linkVersion(t, root, link, "1.0.0")
+	s := &fishShell{dir: filepath.Join(root, "fish")}
+	if err := s.install("mytool"); err != nil {
+		t.Fatal(err)
+	}
+	if !s.installed("mytool") {
+		t.Error("a file calling this binary by its own path does not count as installed")
+	}
+
+	t.Setenv("PATH", filepath.Dir(link))
+	old := binPath
+	binPath = linkVersion(t, root, link, "1.0.1")
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	if s.installed("mytool") {
+		t.Error("a file calling a binary that is gone counts as installed")
+	}
+	if err := s.install("mytool"); err != nil {
+		t.Errorf("installing over a stale file: %s", err)
+	}
+	want, err := FishCmd("mytool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(s.file("mytool")); string(got) != want+"\n" {
+		t.Errorf("the file is\n%s\nwant\n%s", got, want)
+	}
+	if err := s.install("mytool"); err == nil || !strings.Contains(err.Error(), "already installed") {
+		t.Errorf("a third install said %v", err)
+	}
+
+	// One whose binary is gone is still install's own, so uninstall takes it.
+	if err := os.WriteFile(s.file("mytool"), []byte(strings.ReplaceAll(want, link, old)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.uninstall("mytool"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(s.file("mytool")); err == nil {
+		t.Error("uninstall left the file")
+	}
+}
+
+// A completion file someone wrote, or one calling another program that is there, is theirs: install
+// says so rather than replace it, and uninstall leaves it.
+func TestFishShellKeepsOthersFile(t *testing.T) {
+	saved := binPath
+	t.Cleanup(func() { binPath = saved })
+	root := t.TempDir()
+	t.Setenv("PATH", "")
+	packaged := filepath.Join(root, "packaged")
+	binPath = packaged
+	if err := os.WriteFile(packaged, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other, err := FishCmd("mytool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binPath = filepath.Join(root, "mine")
+	if err := os.WriteFile(binPath, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"by hand":         "complete -c mytool -s h -d Help\n",
+		"edited":          other + "\ncomplete -c mytool -s h -d Help\n",
+		"another program": other + "\n",
+	} {
+		s := &fishShell{dir: filepath.Join(root, name)}
+		if err := os.MkdirAll(filepath.Dir(s.file("mytool")), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(s.file("mytool"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.install("mytool"); err == nil {
+			t.Errorf("%s: install replaced it", name)
+		}
+		if err := s.uninstall("mytool"); err == nil {
+			t.Errorf("%s: uninstall removed it", name)
+		}
+		if after, _ := os.ReadFile(s.file("mytool")); string(after) != body {
+			t.Errorf("%s: the file became %q", name, after)
+		}
+	}
+}
