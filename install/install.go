@@ -297,17 +297,41 @@ func (s *rcShell) uninstall(cmd string) error {
 	if len(kept) == len(lines) {
 		return fmt.Errorf("not installed in %s", s.path)
 	}
-	// Written through a neighboring file and renamed, so an interrupted
-	// uninstall cannot leave someone with a truncated startup file.
-	tmp := s.path + ".complete.tmp"
-	if err := os.WriteFile(tmp, []byte(strings.Join(kept, "\n")), 0o644); err != nil {
+	return replaceFile(s.path, strings.Join(kept, "\n"))
+}
+
+// replaceFile gives the file at path new content, through a neighboring file and a rename, so an
+// interrupted uninstall cannot leave someone with a truncated startup file. The rename lands on the
+// file behind a link, which a dotfiles repository keeps, and that file's mode stays: it can hold
+// tokens.
+func replaceFile(path, body string) error {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
+	st, err := os.Stat(real)
+	if err != nil {
 		return err
 	}
-	return nil
+	// CreateTemp makes a file only its owner can read, so the content is never more open than it was.
+	tmp, err := os.CreateTemp(filepath.Dir(real), filepath.Base(real)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.WriteString(body)
+	if err == nil {
+		err = tmp.Chmod(st.Mode().Perm())
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), real)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // dropBlock removes what install appended: each line it wrote for cmd, with the block's other lines

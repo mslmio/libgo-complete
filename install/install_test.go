@@ -395,3 +395,45 @@ func TestFishShellRoundTrip(t *testing.T) {
 		t.Error("still installed after uninstall")
 	}
 }
+
+// Uninstall rewrites the startup file, which can be a link into a dotfiles repository and can hold
+// tokens: the link stays one, and the file behind it keeps its mode.
+func TestRcShellUninstallKeepsLinkAndMode(t *testing.T) {
+	binPath = "/usr/local/bin/mytool"
+	for _, mode := range []os.FileMode{0o600, 0o644, 0o664} {
+		root := t.TempDir()
+		target := filepath.Join(root, "dotfiles", "bashrc")
+		if err := os.Mkdir(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte("export TOKEN=x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, mode); err != nil {
+			t.Fatal(err)
+		}
+		s := &rcShell{path: filepath.Join(root, ".bashrc"), body: BashCmd}
+		if err := os.Symlink(filepath.Join("dotfiles", "bashrc"), s.path); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.install("mytool"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.uninstall("mytool"); err != nil {
+			t.Fatal(err)
+		}
+
+		if st, err := os.Lstat(s.path); err != nil || st.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("%o: the startup file is no longer a link: %v, %v", mode, st.Mode(), err)
+		}
+		if st, err := os.Stat(target); err != nil || st.Mode().Perm() != mode {
+			t.Errorf("%o: the file's mode became %o, %v", mode, st.Mode().Perm(), err)
+		}
+		if body, _ := os.ReadFile(target); string(body) != "export TOKEN=x\n" {
+			t.Errorf("%o: uninstall left %q in the file behind the link", mode, body)
+		}
+		if left, _ := os.ReadDir(filepath.Dir(target)); len(left) != 1 {
+			t.Errorf("%o: uninstall left a temporary file: %v", mode, left)
+		}
+	}
+}
