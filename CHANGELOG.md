@@ -2,6 +2,14 @@
 
 What each release changed for you, newest first. Each line is a commit's summary, linked to its full description and diff.
 
+## 1.0.5 - 2026-12-24
+
+### Fixes
+
+- Uninstall keeps a linked startup file a link, and its mode ([`8350040`](https://github.com/mslmio/libgo-complete/commit/83500401cd0fce01b40f54554ef44931bad6ef7b))
+- Installing again repairs a completion that calls a deleted file ([`28f8cd2`](https://github.com/mslmio/libgo-complete/commit/28f8cd25b51ff34c7de396c5ab6ebd01ca0522f2))
+- Uninstall says which completion it leaves, and keeps the file's owner ([`2cf6bd2`](https://github.com/mslmio/libgo-complete/commit/2cf6bd2bcb14f3feac8a0365b86d4c8cf9b3d039))
+
 ## 1.0.4 - 2026-12-23
 
 ### Fixes
