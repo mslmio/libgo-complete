@@ -8,6 +8,10 @@ on:
     tags: ['v*']
   pull_request:
 
+# The checks read the code and write nothing.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
